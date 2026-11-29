@@ -1,2 +1,4 @@
-Ilha Leve v3 - estilo HyperOS: pilula + bolinha (chamada/musica), cartoes expandidos, animacao saindo da camera.
-Gerar APK: GitHub -> Actions -> Build APK. Desinstale a versao anterior antes de instalar (a assinatura muda a cada build).
+Ilha Leve v4 - mola real, gestos, esconder em tela cheia/horizontal, apps bloqueados, progresso,
+indicadores (camera/microfone/carregador/fone), cores, assinatura fixa e modo segundo plano.
+Gerar APK: GitHub -> Actions -> Build APK.
+Assinatura fixa (opcional): crie os Secrets KEYSTORE_B64, KEYSTORE_PASSWORD, KEY_ALIAS e KEY_PASSWORD.

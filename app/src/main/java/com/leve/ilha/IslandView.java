@@ -11,11 +11,14 @@ import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
 import android.text.TextUtils;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewConfiguration;
 import android.view.ViewGroup;
+import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.view.animation.AccelerateDecelerateInterpolator;
-import android.view.animation.OvershootInterpolator;
+import android.view.animation.Interpolator;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -25,12 +28,14 @@ import java.util.Locale;
 /**
  * Janela da ilha. Linha: [pílula principal][bolinha secundária].
  * Estados: CAM (bolinha na câmera) -> COMPACT -> EXPANDED (cartão).
- * A janela só muda de tamanho nas trocas de estado; a animação roda dentro dela.
+ * A janela só muda de tamanho nas trocas de estado; a animação (mola) roda dentro dela.
+ * Gestos: toque = expandir/abrir, segurar = abrir o app, arrastar de lado ou para cima = dispensar.
  */
 final class IslandView extends FrameLayout {
     static final int ST_NONE = 0, ST_CAM = 1, ST_COMPACT = 2, ST_EXPANDED = 3;
     private static final int GREEN = 0xFF3DDC84;
     private static final int CARD = 0xFF2B2B2B;
+    private static final Interpolator SPRING = new Spring(0.62, 2.0, 0.5);
 
     private final IslandService svc;
     private final WindowManager wm;
@@ -51,10 +56,11 @@ final class IslandView extends FrameLayout {
     private final FrameLayout speakerBtn, hangBtn;
     private final ProgressView progress;
     private final int camPx, compactW, compactH, expW, margin, bubbleExtra;
+    private final int accent, tintMode, tintColor, cornerPx, slop;
 
     private int state = ST_NONE;
-    private boolean attached, hasSec;
-    private float radius, ca, ea;
+    private boolean attached, hasSec, suppressed, swiping, swipedOut;
+    private float radius, ca, ea, downX, downY;
     private ValueAnimator anim;
     private int animTarget = -1, animTw, animTh;
     private Content cur;
@@ -68,8 +74,13 @@ final class IslandView extends FrameLayout {
         compactW = dp(p.getInt("cw", 150));
         compactH = dp(36);
         expW = dp(p.getInt("w", 300));
-        margin = dp(20);
+        margin = dp(24);
         bubbleExtra = dp(36);
+        accent = p.getInt("accent", GREEN);
+        tintMode = p.getInt("tint_mode", 0);
+        tintColor = p.getInt("tint_color", 0xFF3A6EA5);
+        cornerPx = dp(p.getInt("corner", 28));
+        slop = ViewConfiguration.get(s).getScaledTouchSlop();
 
         wlp = new WindowManager.LayoutParams(camPx + 2 * margin, camPx + margin,
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
@@ -83,6 +94,14 @@ final class IslandView extends FrameLayout {
             wlp.layoutInDisplayCutoutMode =
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
         }
+
+        // detecção de tela cheia: a barra de status some nos insets da nossa janela
+        setOnApplyWindowInsetsListener((v, ins) -> {
+            if (Build.VERSION.SDK_INT >= 30) {
+                s.onInsets(!ins.isVisible(WindowInsets.Type.statusBars()));
+            }
+            return ins;
+        });
 
         // ---------- linha: pílula + bolinha ----------
         row = new LinearLayout(s);
@@ -116,7 +135,7 @@ final class IslandView extends FrameLayout {
         blp.leftMargin = dp(6);
         row.addView(bubble, blp);
 
-        // ---------- fundo do cartão (gradiente com a cor da capa) ----------
+        // ---------- fundo do cartão ----------
         cardGrad.setOrientation(GradientDrawable.Orientation.BL_TR);
         cardGrad.setColors(new int[]{CARD, CARD});
         cardBg = new View(s);
@@ -134,6 +153,7 @@ final class IslandView extends FrameLayout {
         leftPhone.setColor(GREEN);
         compact.addView(leftPhone, llp);
         eq = new Equalizer(s);
+        eq.setColor(accent);
         FrameLayout.LayoutParams elp = new FrameLayout.LayoutParams(dp(20), dp(14),
                 Gravity.END | Gravity.CENTER_VERTICAL);
         elp.rightMargin = dp(12);
@@ -145,6 +165,7 @@ final class IslandView extends FrameLayout {
         tlp.rightMargin = dp(14);
         compact.addView(timeTv, tlp);
         compact.setOnClickListener(v -> s.onCompactTap());
+        compact.setOnLongClickListener(v -> { s.onLongPress(); return true; });
         pill.addView(compact, new FrameLayout.LayoutParams(compactW, compactH,
                 Gravity.TOP | Gravity.CENTER_HORIZONTAL));
 
@@ -164,7 +185,7 @@ final class IslandView extends FrameLayout {
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         clp.leftMargin = dp(12);
         top.addView(col, clp);
-        timeBig = tv(16, GREEN, true, 1);
+        timeBig = tv(16, accent, true, 1);
         top.addView(timeBig);
 
         IconView spIc = new IconView(s, IconView.SPEAKER);
@@ -180,6 +201,7 @@ final class IslandView extends FrameLayout {
         hbl.leftMargin = dp(8);
         top.addView(hangBtn, hbl);
         top.setOnClickListener(v -> s.onExpandedTap());
+        top.setOnLongClickListener(v -> { s.onLongPress(); return true; });
 
         controls = new LinearLayout(s);
         controls.setOrientation(LinearLayout.HORIZONTAL);
@@ -253,6 +275,13 @@ final class IslandView extends FrameLayout {
             pill.invalidateOutline();
             setGroupAlpha(0f, 0f);
         }
+        if (swipedOut) {           // item dispensado, mas ainda há algo para mostrar
+            swipedOut = false;
+            row.setTranslationX(0f);
+            row.setTranslationY(0f);
+            row.setAlpha(0f);
+            row.animate().alpha(1f).setDuration(140).start();
+        }
         goTo(target);
         if (state == ST_COMPACT && (anim == null || !anim.isRunning())) {
             resizeWindow(compactWindowW(), compactH + margin);
@@ -261,7 +290,7 @@ final class IslandView extends FrameLayout {
 
     void hide() {
         if (!attached) return;
-        if (state == ST_CAM && pillLp.width == camPx && pillLp.height == camPx) {
+        if (swipedOut || (state == ST_CAM && pillLp.width == camPx && pillLp.height == camPx)) {
             detach();
             return;
         }
@@ -270,13 +299,22 @@ final class IslandView extends FrameLayout {
 
     void destroy() { detach(); }
 
+    /** Esconde sem desanexar (a janela continua lendo os insets para detectar tela cheia). */
+    void setSuppressed(boolean s) {
+        if (!attached || suppressed == s) return;
+        suppressed = s;
+        row.setVisibility(s ? View.INVISIBLE : View.VISIBLE);
+        if (s) wlp.flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+        else wlp.flags &= ~WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+        try { wm.updateViewLayout(this, wlp); } catch (Exception ignored) { }
+    }
+
     void setTime(String s) {
         lastTime = s;
-        timeTv.setText(s);
-        if (cur != null) {
-            if (cur.type == Content.CALL) text.setText(s);
-            else if (cur.type == Content.TIMER) timeBig.setText(s);
-        }
+        if (cur == null) return;
+        if (cur.type == Content.CALL || cur.type == Content.TIMER) timeTv.setText(s);
+        if (cur.type == Content.CALL) text.setText(s);
+        else if (cur.type == Content.TIMER) timeBig.setText(s);
     }
 
     void updateProgress() {
@@ -294,6 +332,8 @@ final class IslandView extends FrameLayout {
         boolean media = c.type == Content.MEDIA;
         boolean call = c.type == Content.CALL;
         boolean timer = c.type == Content.TIMER;
+        boolean live = c.type == Content.LIVE;
+        boolean badge = c.badge != null;
 
         // compacta
         leftPhone.setVisibility(call ? View.VISIBLE : View.GONE);
@@ -301,7 +341,13 @@ final class IslandView extends FrameLayout {
         if (!call) left.set(c.icon, glyph(c));
         eq.setVisibility(media ? View.VISIBLE : View.GONE);
         eq.setRunning(media && c.playing);
-        timeTv.setVisibility(call || timer ? View.VISIBLE : View.GONE);
+        timeTv.setVisibility(call || timer || badge ? View.VISIBLE : View.GONE);
+        if (badge) {
+            timeTv.setText(c.badge);
+            timeTv.setTextColor(c.badgeColor);
+        } else {
+            timeTv.setTextColor(call ? GREEN : accent);
+        }
 
         // expandida
         cover.setBg(call ? 0xFF3C9B4D : 0xFF2A2A2A);
@@ -318,10 +364,19 @@ final class IslandView extends FrameLayout {
         speakerBtn.setVisibility(call && c.speaker != null ? View.VISIBLE : View.GONE);
         hangBtn.setVisibility(call && c.hangup != null ? View.VISIBLE : View.GONE);
         controls.setVisibility(media ? View.VISIBLE : View.GONE);
-        progressRow.setVisibility(media ? View.VISIBLE : View.GONE);
+        boolean showProg = media || (live && c.progress >= 0f);
+        progressRow.setVisibility(showProg ? View.VISIBLE : View.GONE);
+        progress.setSeekable(media);
         playIc.setType(c.playing ? IconView.PAUSE : IconView.PLAY);
-        cardGrad.setColors(new int[]{mix(CARD, c.tint, 0.55f), CARD});
-        updateProgress();
+        int base = tintMode == 1 ? tintColor : c.tint;
+        cardGrad.setColors(new int[]{mix(CARD, base, 0.55f), CARD});
+        if (media) {
+            updateProgress();
+        } else if (live && c.progress >= 0f) {
+            elapsedTv.setText("");
+            durTv.setText(Math.round(c.progress * 100f) + "%");
+            progress.setFrac(c.progress);
+        }
 
         // bolinha secundária
         if (sec != null) {
@@ -334,6 +389,7 @@ final class IslandView extends FrameLayout {
     }
 
     private String glyph(Content c) {
+        if (c.glyph != null) return c.glyph;
         switch (c.type) {
             case Content.CALL: {
                 CharSequence t = c.title;
@@ -363,7 +419,7 @@ final class IslandView extends FrameLayout {
         if (target == ST_EXPANDED) {
             tw = expW;
             th = expandedHeight();
-            tr = dp(28);
+            tr = cornerPx;
             winW = expW + 2 * margin;
             expLp.height = th;
             expanded.setLayoutParams(expLp);
@@ -397,25 +453,25 @@ final class IslandView extends FrameLayout {
 
         ValueAnimator a = ValueAnimator.ofFloat(0f, 1f);
         anim = a;
-        a.setDuration(target == ST_EXPANDED ? 380 : target == ST_COMPACT ? 300 : 220);
-        a.setInterpolator(target == ST_CAM
-                ? new AccelerateDecelerateInterpolator() : new OvershootInterpolator(0.8f));
+        a.setDuration(target == ST_EXPANDED ? 520 : target == ST_COMPACT ? 460 : 220);
+        a.setInterpolator(target == ST_CAM ? new AccelerateDecelerateInterpolator() : SPRING);
         a.addUpdateListener(va -> {
             float f = (Float) va.getAnimatedValue();
-            pillLp.width = Math.min(wlp.width, Math.round(sw + (tw - sw) * f));
-            pillLp.height = Math.min(wlp.height, Math.round(sh + (th - sh) * f));
+            pillLp.width = Math.max(1, Math.min(wlp.width, Math.round(sw + (tw - sw) * f)));
+            pillLp.height = Math.max(1, Math.min(wlp.height, Math.round(sh + (th - sh) * f)));
             pill.setLayoutParams(pillLp);
             float rr = lerp(sr, tr, c01(f));
             rr = Math.min(rr, Math.min(pillLp.width, pillLp.height) / 2f);
             radius = rr;
             bg.setCornerRadius(rr);
             pill.invalidateOutline();
+            float g = c01(f);
             if (target == ST_EXPANDED) {
-                setGroupAlpha(lerp(sca, 0f, c01(f * 2.5f)), lerp(sea, 1f, c01((f - 0.35f) / 0.65f)));
+                setGroupAlpha(lerp(sca, 0f, c01(g * 2.5f)), lerp(sea, 1f, c01((g - 0.3f) / 0.5f)));
             } else if (target == ST_COMPACT) {
-                setGroupAlpha(lerp(sca, 1f, c01((f - 0.35f) / 0.65f)), lerp(sea, 0f, c01(f * 2.5f)));
+                setGroupAlpha(lerp(sca, 1f, c01((g - 0.3f) / 0.5f)), lerp(sea, 0f, c01(g * 2.5f)));
             } else {
-                setGroupAlpha(lerp(sca, 0f, c01(f * 2.5f)), lerp(sea, 0f, c01(f * 2.5f)));
+                setGroupAlpha(lerp(sca, 0f, c01(g * 2.5f)), lerp(sea, 0f, c01(g * 2.5f)));
             }
         });
         a.addListener(new AnimatorListenerAdapter() {
@@ -461,11 +517,84 @@ final class IslandView extends FrameLayout {
         }
         animTarget = -1;
         eq.setRunning(false);
+        row.animate().cancel();
+        row.setTranslationX(0f);
+        row.setTranslationY(0f);
+        row.setAlpha(1f);
+        swipedOut = false;
+        suppressed = false;
         if (attached) {
             try { wm.removeView(this); } catch (Exception ignored) { }
         }
         attached = false;
         state = ST_NONE;
+    }
+
+    // --------------------------------------------------------------- gestos
+
+    @Override public boolean onInterceptTouchEvent(MotionEvent e) {
+        switch (e.getActionMasked()) {
+            case MotionEvent.ACTION_DOWN:
+                downX = e.getRawX();
+                downY = e.getRawY();
+                swiping = false;
+                break;
+            case MotionEvent.ACTION_MOVE:
+                if (!swiping) {
+                    float dx = e.getRawX() - downX, dy = e.getRawY() - downY;
+                    boolean horiz = Math.abs(dx) > slop * 2 && Math.abs(dx) > Math.abs(dy);
+                    boolean up = dy < -slop * 2 && Math.abs(dy) > Math.abs(dx);
+                    if (horiz || up) {
+                        swiping = true;
+                        return true;
+                    }
+                }
+                break;
+            default:
+                break;
+        }
+        return false;
+    }
+
+    @Override public boolean onTouchEvent(MotionEvent e) {
+        switch (e.getActionMasked()) {
+            case MotionEvent.ACTION_DOWN:
+                downX = e.getRawX();
+                downY = e.getRawY();
+                return true;
+            case MotionEvent.ACTION_MOVE:
+                if (swiping) {
+                    row.setTranslationX((e.getRawX() - downX) * 0.8f);
+                    row.setTranslationY(Math.min(0f, (e.getRawY() - downY) * 0.8f));
+                }
+                return true;
+            case MotionEvent.ACTION_UP:
+            case MotionEvent.ACTION_CANCEL:
+                if (swiping) {
+                    swiping = false;
+                    finishSwipe(e.getRawX() - downX, e.getRawY() - downY);
+                }
+                return true;
+            default:
+                return true;
+        }
+    }
+
+    private void finishSwipe(float dx, float dy) {
+        float needX = dp(60), needY = dp(26);
+        boolean side = Math.abs(dx) > needX;
+        boolean up = dy < -needY;
+        if (side || up) {
+            float tx = side ? Math.signum(dx) * getWidth() : 0f;
+            float ty = side ? 0f : -dp(60);
+            row.animate().translationX(tx).translationY(ty).alpha(0f).setDuration(160)
+                    .withEndAction(() -> {
+                        swipedOut = true;
+                        svc.onSwipe();
+                    }).start();
+        } else {
+            row.animate().translationX(0f).translationY(0f).setDuration(180).start();
+        }
     }
 
     // -------------------------------------------------------------- helpers

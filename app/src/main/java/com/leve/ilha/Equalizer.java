@@ -22,6 +22,11 @@ final class Equalizer extends View {
         p.setColor(0xFF7CFFB2);
     }
 
+    void setColor(int c) {
+        p.setColor(c);
+        invalidate();
+    }
+
     void setRunning(boolean r) {
         if (r == running) return;
         running = r;

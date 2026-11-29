@@ -16,6 +16,7 @@ final class ProgressView extends View {
     private float frac;
     private boolean dragging;
     private OnSeek cb;
+    private boolean seekable = true;
 
     ProgressView(Context c) {
         super(c);
@@ -28,6 +29,11 @@ final class ProgressView extends View {
 
     void setOnSeek(OnSeek o) { cb = o; }
 
+    void setSeekable(boolean s) {
+        seekable = s;
+        invalidate();
+    }
+
     void setFrac(float f) {
         if (dragging) return;
         frac = f < 0 ? 0 : (f > 1 ? 1 : f);
@@ -39,7 +45,7 @@ final class ProgressView extends View {
         cv.drawRoundRect(x0, cy - barH / 2, x1, cy + barH / 2, barH / 2, barH / 2, track);
         float x = x0 + (x1 - x0) * frac;
         cv.drawRoundRect(x0, cy - barH / 2, x, cy + barH / 2, barH / 2, barH / 2, fill);
-        cv.drawCircle(x, cy, knobR, fill);
+        if (seekable) cv.drawCircle(x, cy, knobR, fill);
     }
 
     private void move(float x) {
@@ -50,6 +56,7 @@ final class ProgressView extends View {
     }
 
     @Override public boolean onTouchEvent(MotionEvent e) {
+        if (!seekable) return false;
         switch (e.getAction()) {
             case MotionEvent.ACTION_DOWN:
                 dragging = true;
